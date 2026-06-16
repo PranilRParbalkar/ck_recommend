@@ -1,0 +1,10 @@
+# Generated reports
+CK_Recommendations_Report_*.html
+
+# Logs
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.env
