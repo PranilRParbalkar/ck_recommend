@@ -173,9 +173,9 @@ def connect_snowflake(connection_name: str = None) -> snowflake.connector.Snowfl
 def get_pending_recommendations(conn, batch_size: int = 10, specific_table: str = None) -> List[Dict]:
     """Fetch pending recommendations from CKR_VALIDATION_RESULTS."""
     if specific_table:
-        where_clause = f"WHERE FULL_TABLE_NAME = '{specific_table}' AND RUN_DATE = (SELECT MAX(RUN_DATE) FROM {DATABASE}.{SCHEMA}.{VALIDATION_TABLE})"
+        where_clause = f"WHERE FULL_TABLE_NAME = '{specific_table}' AND BATCH_ID = (SELECT MAX(BATCH_ID) FROM {DATABASE}.{SCHEMA}.{VALIDATION_TABLE})"
     else:
-        where_clause = f"WHERE (FINAL_VERDICT IS NULL OR FINAL_VERDICT LIKE 'PENDING%') AND RUN_DATE = (SELECT MAX(RUN_DATE) FROM {DATABASE}.{SCHEMA}.{VALIDATION_TABLE})"
+        where_clause = f"WHERE (FINAL_VERDICT IS NULL OR FINAL_VERDICT LIKE 'PENDING%') AND BATCH_ID = (SELECT MAX(BATCH_ID) FROM {DATABASE}.{SCHEMA}.{VALIDATION_TABLE})"
 
     sql = f"""
     SELECT
@@ -314,7 +314,8 @@ def update_validation_result(conn, full_table_name: str,
                              deterministic_status: str, deterministic_notes: str,
                              coco_status: str = None, coco_notes: str = None,
                              final_verdict: str = None, final_key: str = None,
-                             final_ddl: str = None, verdict_reason: str = None):
+                             final_ddl: str = None, verdict_reason: str = None,
+                             merge_modification: str = None):
     """Update CKR_VALIDATION_RESULTS with structured validation outcome."""
     
     # Final verdict logic: CoCo overrides deterministic if present, otherwise deterministic wins
@@ -331,9 +332,10 @@ def update_validation_result(conn, full_table_name: str,
         FINAL_CLUSTERING_KEY = %s,
         FINAL_ALTER_STATEMENT = %s,
         VERDICT_REASON = %s,
+        MERGE_MODIFICATION = %s,
         VALIDATED_AT = CURRENT_TIMESTAMP()
     WHERE FULL_TABLE_NAME = %s
-      AND RUN_DATE = (SELECT MAX(RUN_DATE) FROM {DATABASE}.{SCHEMA}.{VALIDATION_TABLE})
+      AND BATCH_ID = (SELECT MAX(BATCH_ID) FROM {DATABASE}.{SCHEMA}.{VALIDATION_TABLE})
     """
 
     cursor = conn.cursor()
@@ -346,6 +348,7 @@ def update_validation_result(conn, full_table_name: str,
         final_key,
         final_ddl,
         verdict_reason or '',
+        merge_modification,
         full_table_name
     ))
     conn.commit()
@@ -630,6 +633,7 @@ COCO_SYSTEM_PROMPT = """You are a Snowflake clustering key expert with deep doma
 6. **Micro-partition sweet spot**: A column that divides a table into 100-10,000 groups creates optimal partition alignment
 7. **Reclustering cost**: Snowflake automatically reclusters in background. INSERT_ONLY tables = cheap. MERGE/DELETE heavy = expensive reclustering.
 8. **Never cluster by**: Primary keys (_PK, _ID, _HK), hash keys, ROWIDs, or any column with >95% uniqueness
+9. **Never include columns with >50% NULL** in a clustering key — NULLs create one massive partition group that cannot be pruned. If the MEASURED CARDINALITIES section shows a column with NULL >50%, you MUST exclude it from your FINAL_KEY even if it has high query count.
 
 ## EATON DATA ARCHITECTURE
 
@@ -666,6 +670,10 @@ COCO_SYSTEM_PROMPT = """You are a Snowflake clustering key expert with deep doma
 
 ## YOUR ROLE IN THE VALIDATION PIPELINE
 
+IMPORTANT: When querying account usage views, ALWAYS use ADMIN_DB.ACCOUNT_USAGE (NOT SNOWFLAKE.ACCOUNT_USAGE). Examples:
+- ADMIN_DB.ACCOUNT_USAGE.QUERY_HISTORY (not SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY)
+- ADMIN_DB.ACCOUNT_USAGE.COLUMN_QUERY_PRUNING_HISTORY (not SNOWFLAKE.ACCOUNT_USAGE.*)
+
 You receive:
 1. The deterministic engine's recommendation (which columns, estimated savings)
 2. Actual measured cardinalities from the table
@@ -682,13 +690,18 @@ def build_coco_prompt(rec: Dict, col_types: Dict, cardinalities: Dict, determini
     """Build prompt for CoCo including deterministic findings for verification."""
 
     full_table = rec['FULL_TABLE_NAME']
+    table_name = rec['TABLE_NAME']
     key_col_1 = rec['KEY_COL_1']
+    table_id = rec.get('TABLE_ID', 0)
     key_col_2 = rec['KEY_COL_2'] or 'None'
 
-    # Format cardinality info
+    # Format cardinality info + NULL warnings
     card_info = ""
+    null_warnings = ""
     for col, data in cardinalities.items():
         card_info += f"  - {col}: {data['cardinality']:,} distinct, {data['uniqueness_pct']}% unique, NULL={data.get('null_pct', 0)}%, type={col_types.get(col, 'UNKNOWN')}\n"
+        if data.get('null_pct', 0) > 50:
+            null_warnings += f"  - WARNING: {col} has {data.get('null_pct', 0)}% NULL values — DO NOT include in clustering key (creates one massive partition for NULLs)\n"
 
     # Format issues from deterministic pass
     det_issues = "\n".join(f"  - {i}" for i in deterministic['issues']) if deterministic['issues'] else "  None"
@@ -735,7 +748,7 @@ These are columns that typically work well for this table category at Eaton.
 - {layer_ctx}
 
 ## MEASURED CARDINALITIES (via APPROX_COUNT_DISTINCT)
-{card_info}
+{card_info}{null_warnings}
 ## QUERY PATTERNS (from 30-day COLUMN_QUERY_PRUNING_HISTORY)
 - Top Filters: {rec.get('TOP_FILTER_COLUMNS', 'N/A')}
 - Col1 queries: {rec.get('KEY1_QUERY_COUNT', 0)} | Col2 queries: {rec.get('KEY2_QUERY_COUNT', 0)}
@@ -747,18 +760,73 @@ These are columns that typically work well for this table category at Eaton.
 - Modified key (if any): {deterministic['modified_key'] or 'None'}
 {domain_ctx}{pattern_hints}
 ## YOUR TASKS
-1. **Verify**: Do the deterministic findings make sense? Are the savings realistic given {100 - float(rec['PRUNE_PCT'] or 0):.0f}% of partitions being scanned unnecessarily?
-2. **Evaluate**: Based on the cardinalities, NULL percentages, and query patterns provided, is the recommended key optimal? Consider skew, column order, and filter alignment.
-3. **Investigate alternatives** (if key is rejected or both columns are unsuitable): Run SQL to check cardinality of 3-5 promising columns from the table. Use targeted queries only:
-   - SELECT APPROX_COUNT_DISTINCT("col_name") FROM {full_table}
-   - Focus on columns from TOP_FILTER_COLUMNS or common patterns (BUKRS, WERKS, VKORG, STATUS, TYPE, DATE columns)
-   - Do NOT read full schema on wide tables — pick specific columns to check
-4. **Recommend**: Provide the BEST clustering key. If rejecting, always suggest an alternative if one exists.
+1. **Verify savings**: Do the deterministic findings make sense? Are the savings realistic given {100 - float(rec['PRUNE_PCT'] or 0):.0f}% of partitions being scanned unnecessarily?
 
-Keep your response concise (under 800 words). At the END, include these EXACT lines:
+2. **Evaluate key quality**: Based on the cardinalities, NULL percentages, and query patterns provided, is the recommended key optimal? Consider skew, column order, and filter alignment.
+
+3. **Check workload type AND MERGE pattern** (CRITICAL):
+   Step A - Get workload mix:
+   ```sql
+   SELECT QUERY_TYPE, COUNT(*) AS cnt, SUM(TOTAL_ELAPSED_TIME)/1000 AS elapsed_sec
+   FROM ADMIN_DB.ACCOUNT_USAGE.QUERY_HISTORY
+   WHERE QUERY_TEXT ILIKE '%{table_name}%'
+     AND START_TIME >= DATEADD('day', -30, CURRENT_TIMESTAMP())
+     AND QUERY_TYPE IN ('SELECT','MERGE','INSERT','UPDATE','DELETE')
+   GROUP BY 1 ORDER BY 3 DESC;
+   ```
+   Step B - If MERGE queries exist, examine the ON clause pattern:
+   ```sql
+   SELECT QUERY_TEXT
+   FROM ADMIN_DB.ACCOUNT_USAGE.QUERY_HISTORY
+   WHERE QUERY_TEXT ILIKE '%MERGE%{table_name}%'
+     AND QUERY_TYPE = 'MERGE'
+     AND START_TIME >= DATEADD('day', -30, CURRENT_TIMESTAMP())
+   ORDER BY TOTAL_ELAPSED_TIME DESC
+   LIMIT 3;
+   ```
+   Step C - MERGE hash() detection rules:
+   - If MERGE ON clause contains `hash(col1, col2, ...)` or `MD5(...)` or `SHA1(...)`: 
+     FLAG: "hash() in MERGE ON clause PREVENTS partition pruning regardless of clustering key"
+   - Identify the actual PK columns inside the hash() call
+   - RECOMMEND: "Remove hash() wrapper. Use direct equality: ON src.col1 = tgt.col1 AND src.col2 = tgt.col2"
+   - If hash is removed AND clustering key aligns with those PK columns, MERGE will benefit from pruning
+   - Include in verdict: "MERGE queries (X% of elapsed time) currently bypass pruning due to hash(). Recommend query modification: [specific rewrite]. After modification + clustering, MERGE pruning benefit estimated at Y%."
+   
+   Interpretation:
+   - If MERGE/INSERT/UPDATE dominate (>60% elapsed) AND hash() is present: status = "APPROVED WITH MONITORING" and include query modification recommendation
+   - If MERGE dominates but NO hash(): clustering on WHERE-filter columns still benefits SELECT queries
+   - If SELECT dominates (>60% elapsed): clustering directly benefits the workload
+
+4. **Verify filter alignment**: Confirm proposed columns are actually used in WHERE clauses by expensive SELECT queries:
+   ```sql
+   SELECT COLUMN_NAME, SUM(AGGREGATE_QUERY_ELAPSED_TIME)/1000 AS elapsed_sec, SUM(NUM_QUERIES) AS queries
+   FROM ADMIN_DB.ACCOUNT_USAGE.COLUMN_QUERY_PRUNING_HISTORY
+   WHERE TABLE_ID = {table_id} AND ACCESS_TYPE = 'WHERE'
+     AND INTERVAL_START_TIME >= DATEADD('day', -30, CURRENT_TIMESTAMP())
+   GROUP BY 1 ORDER BY 2 DESC LIMIT 5;
+   ```
+   If the proposed key columns do NOT appear here, REJECT and suggest columns that DO.
+
+5. **Estimate reclustering cost** (for DML tables): If DML pattern is INSERT_ONLY with high volume or UPSERT_HEAVY, note that:
+   - INSERT_ONLY: Low reclustering cost (~$0.50-2/day for large tables)
+   - UPSERT_HEAVY/MERGE: Higher reclustering cost (~$2-10/day) as clustering is disrupted by updates
+   - State whether expected reclustering cost is justified by the savings
+
+6. **Investigate alternatives** (if key is rejected or misaligned): Check cardinality of the actual WHERE columns:
+   - SELECT APPROX_COUNT_DISTINCT("col_name") FROM {full_table}
+
+7. **Final recommendation**: Provide the BEST clustering key. State clearly:
+   - Which queries WILL benefit (SELECT with WHERE filters on key columns)
+   - Which queries will NOT benefit (MERGE on PK, point lookups)
+   - Expected net benefit after reclustering cost
+   - If MERGE uses hash(): Include the MERGE query modification recommendation (remove hash, use direct equality)
+   - If query modification is needed, state: "QUERY MODIFICATION REQUIRED: [specific rewrite suggestion]"
+
+Keep your response concise (under 1000 words). At the END, include these EXACT lines:
 FINAL_STATUS: <APPROVED | MODIFY KEY THEN IMPLEMENT | APPROVED WITH MONITORING | REJECTED - High-cardinality column | REJECTED - Not suitable for clustering>
 FINAL_KEY: <LINEAR(...) expression or None>
 FINAL_DDL: <ALTER TABLE {full_table} CLUSTER BY LINEAR(...); or None>
+MERGE_MODIFICATION: <If hash() detected in MERGE ON clause, provide the rewrite here. Example: "Remove hash(COL1,COL2) from ON clause. Use: ON src.COL1 = tgt.COL1 AND src.COL2 = tgt.COL2" | None>
 """
     return prompt
 
@@ -772,7 +840,7 @@ async def call_coco_sdk(prompt: str, connection_name: str) -> str:
 
     options = CortexCodeAgentOptions(
         connection=connection_name,
-        max_turns=8,
+        max_turns=15,
         permission_mode="bypassPermissions",
         allow_dangerously_skip_permissions=True,
         stderr=_log_stderr,
@@ -823,46 +891,61 @@ async def call_coco_sdk(prompt: str, connection_name: str) -> str:
 
 def parse_coco_overrides(coco_response: str) -> Dict:
     """
-    Extract FINAL_STATUS/FINAL_KEY/FINAL_DDL from CoCo response using regex.
+    Extract FINAL_STATUS/FINAL_KEY/FINAL_DDL/MERGE_MODIFICATION from CoCo response using regex.
     Falls back gracefully if CoCo didn't follow the format.
     """
-    result = {'status': None, 'key': None, 'ddl': None}
+    result = {'status': None, 'key': None, 'ddl': None, 'merge_modification': None}
+
+    # Strip markdown bold formatting that CoCo sometimes adds
+    clean_response = coco_response.replace('**', '')
 
     # Try FINAL_STATUS first (our preferred format)
-    status_match = re.search(r'FINAL_STATUS:\s*(.+?)(?:\n|$)', coco_response)
+    status_match = re.search(r'FINAL_STATUS:\s*(.+?)(?:\n|$)', clean_response)
     if status_match:
         result['status'] = status_match.group(1).strip()
 
     # Fallback: try STATUS: format
     if not result['status']:
-        status_match = re.search(r'^STATUS:\s*(.+?)(?:\n|$)', coco_response, re.MULTILINE)
+        status_match = re.search(r'^STATUS:\s*(.+?)(?:\n|$)', clean_response, re.MULTILINE)
         if status_match:
             result['status'] = status_match.group(1).strip()
 
     # Extract key
-    key_match = re.search(r'FINAL_KEY:\s*(.+?)(?:\n|$)', coco_response)
+    key_match = re.search(r'FINAL_KEY:\s*(.+?)(?:\n|$)', clean_response)
     if key_match:
         val = key_match.group(1).strip()
         if val.lower() != 'none':
             result['key'] = val
     else:
-        key_match = re.search(r'MODIFIED_KEY:\s*(.+?)(?:\n|$)', coco_response)
+        key_match = re.search(r'MODIFIED_KEY:\s*(.+?)(?:\n|$)', clean_response)
         if key_match:
             val = key_match.group(1).strip()
             if val.lower() != 'none':
                 result['key'] = val
 
     # Extract DDL
-    ddl_match = re.search(r'FINAL_DDL:\s*(.+?)(?:\n|$)', coco_response)
+    ddl_match = re.search(r'FINAL_DDL:\s*(.+?)(?:\n|$)', clean_response)
     if ddl_match:
         val = ddl_match.group(1).strip()
         if val.lower() != 'none':
             result['ddl'] = val
     else:
         # Try to find ALTER TABLE ... CLUSTER BY in the response
-        ddl_match = re.search(r'(ALTER TABLE\s+\S+\s+CLUSTER BY\s+LINEAR\([^)]+\);?)', coco_response, re.IGNORECASE)
+        ddl_match = re.search(r'(ALTER TABLE\s+\S+\s+CLUSTER BY\s+LINEAR\([^)]+\);?)', clean_response, re.IGNORECASE)
         if ddl_match:
             result['ddl'] = ddl_match.group(1).strip()
+
+    # Extract MERGE_MODIFICATION
+    merge_match = re.search(r'MERGE_MODIFICATION:\s*(.+?)(?:\n|$)', clean_response)
+    if merge_match:
+        val = merge_match.group(1).strip()
+        if val.lower() != 'none':
+            result['merge_modification'] = val
+    else:
+        # Fallback: detect hash() recommendation in free text
+        hash_match = re.search(r'[Rr]emove\s+hash\([^)]*\)[^.]*\.', clean_response)
+        if hash_match:
+            result['merge_modification'] = hash_match.group(0).strip()
 
     return result
 
@@ -978,8 +1061,27 @@ async def validate_single_table(rec: Dict, conn, conn_name: str, direct_mode: bo
             coco_status = coco_overrides.get('status')
             coco_key = coco_overrides.get('key')
             coco_ddl = coco_overrides.get('ddl')
+            merge_mod = coco_overrides.get('merge_modification')
             if coco_status:
                 log.info(f"  CoCo verdict: {coco_status}")
+            if merge_mod:
+                log.info(f"  MERGE modification: {merge_mod}")
+            
+            # SAFEGUARD: Strip any NULL-heavy columns (>50%) from CoCo's suggested key
+            if coco_key and cardinalities:
+                null_cols = [col for col, data in cardinalities.items() if data.get('null_pct', 0) > 50]
+                if null_cols:
+                    for nc in null_cols:
+                        if nc in coco_key:
+                            coco_key = coco_key.replace(f', {nc}', '').replace(f'{nc}, ', '').replace(nc, '')
+                            log.info(f"  Stripped NULL-heavy column '{nc}' from CoCo key")
+                    coco_key = re.sub(r'LINEAR\(\s*,\s*', 'LINEAR(', coco_key)
+                    coco_key = re.sub(r',\s*\)', ')', coco_key)
+                    coco_key = re.sub(r',\s*,', ',', coco_key)
+                    if coco_key == 'LINEAR()':
+                        coco_key = None
+                    if coco_key:
+                        coco_ddl = f"ALTER TABLE {full_table} CLUSTER BY {coco_key};"
 
         # Step 6: Determine final verdict
         # CoCo overrides deterministic if it provides a status, otherwise deterministic wins
@@ -995,6 +1097,15 @@ async def validate_single_table(rec: Dict, conn, conn_name: str, direct_mode: bo
             verdict_reason = f"CoCo confirmed: {det_status}"
         else:
             verdict_reason = f"Deterministic only (no CoCo): {det_status}"
+        
+        # Append MERGE modification recommendation if detected
+        if merge_mod:
+            verdict_reason += f" | MERGE QUERY MODIFICATION: {merge_mod}"
+            # Also append to coco_notes for visibility in the report
+            if coco_notes:
+                coco_notes += f"\n\n--- MERGE ANALYSIS ---\n{merge_mod}"
+            else:
+                coco_notes = f"MERGE ANALYSIS: {merge_mod}"
 
         # Step 7: Update table with structured results
         update_validation_result(
@@ -1006,7 +1117,8 @@ async def validate_single_table(rec: Dict, conn, conn_name: str, direct_mode: bo
             final_verdict=final_verdict,
             final_key=final_key,
             final_ddl=final_ddl,
-            verdict_reason=verdict_reason
+            verdict_reason=verdict_reason,
+            merge_modification=merge_mod
         )
         log.info(f"  Final verdict: {final_verdict}")
         return (True, final_verdict)
@@ -1134,9 +1246,15 @@ async def validate_parallel_batch(recs: List[Dict], conn, conn_name: str, direct
                 coco_results.append(None)
                 continue
             log.info(f"  [{i}/{total}] CoCo analyzing: {item['rec']['FULL_TABLE_NAME']}")
-            prompt = build_coco_prompt(item['rec'], item['col_types'], item['cardinalities'], item['deterministic'])
-            result = await call_coco_sdk(prompt, conn_name)
-            coco_results.append(result)
+            try:
+                prompt = build_coco_prompt(item['rec'], item['col_types'], item['cardinalities'], item['deterministic'])
+                result = await call_coco_sdk(prompt, conn_name)
+                coco_results.append(result)
+                # Small delay between calls to avoid subprocess conflicts
+                await asyncio.sleep(2)
+            except Exception as e:
+                log.error(f"  [{i}/{total}] CoCo call failed: {e}")
+                coco_results.append(f"[CoCo error: {str(e)}]")
     else:
         coco_results = [None] * total
     
@@ -1175,6 +1293,26 @@ async def validate_parallel_batch(recs: List[Dict], conn, conn_name: str, direct
             coco_status = coco_overrides.get('status')
             coco_key = coco_overrides.get('key')
             coco_ddl = coco_overrides.get('ddl')
+            merge_mod = coco_overrides.get('merge_modification')
+            
+            # SAFEGUARD: Strip any NULL-heavy columns (>50%) from CoCo's suggested key
+            if coco_key and item.get('cardinalities'):
+                null_cols = [col for col, data in item['cardinalities'].items() if data.get('null_pct', 0) > 50]
+                if null_cols:
+                    for nc in null_cols:
+                        if nc in coco_key:
+                            coco_key = coco_key.replace(f', {nc}', '').replace(f'{nc}, ', '').replace(nc, '')
+                            log.info(f"    Stripped NULL-heavy column '{nc}' from CoCo key")
+                    # Clean up LINEAR() formatting
+                    coco_key = re.sub(r'LINEAR\(\s*,\s*', 'LINEAR(', coco_key)
+                    coco_key = re.sub(r',\s*\)', ')', coco_key)
+                    coco_key = re.sub(r',\s*,', ',', coco_key)
+                    if coco_key == 'LINEAR()':
+                        coco_key = None
+                    if coco_key:
+                        coco_ddl = f"ALTER TABLE {full_table} CLUSTER BY {coco_key};"
+        else:
+            merge_mod = None
         
         # Final verdict
         final_verdict = coco_status or det_status
@@ -1188,6 +1326,14 @@ async def validate_parallel_batch(recs: List[Dict], conn, conn_name: str, direct
         else:
             verdict_reason = f"Deterministic only: {det_status}"
         
+        # Append MERGE modification recommendation if detected
+        if merge_mod:
+            verdict_reason += f" | MERGE QUERY MODIFICATION: {merge_mod}"
+            if coco_notes:
+                coco_notes += f"\n\n--- MERGE ANALYSIS ---\n{merge_mod}"
+            else:
+                coco_notes = f"MERGE ANALYSIS: {merge_mod}"
+        
         update_validation_result(
             conn, full_table,
             deterministic_status=det_status,
@@ -1197,7 +1343,8 @@ async def validate_parallel_batch(recs: List[Dict], conn, conn_name: str, direct
             final_verdict=final_verdict,
             final_key=final_key,
             final_ddl=final_ddl,
-            verdict_reason=verdict_reason
+            verdict_reason=verdict_reason,
+            merge_modification=merge_mod
         )
         validated += 1
         log.info(f"  [{i+1}/{total}] {full_table} -> {final_verdict}")

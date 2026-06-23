@@ -30,10 +30,10 @@ def generate_report():
                est_annual_savings_usd, est_annual_hours_saved,
                size_gb, row_count, total_queries, prune_pct,
                KEY_COL_1, KEY_COL_2, dml_pattern_type, RANK,
-               DETERMINISTIC_NOTES, COCO_NOTES
+               DETERMINISTIC_NOTES, COCO_NOTES, MERGE_MODIFICATION
         FROM ADMIN_DB.DUMMY.CKR_VALIDATION_RESULTS
         WHERE FINAL_VERDICT IS NOT NULL
-          AND RUN_DATE = (SELECT MAX(RUN_DATE) FROM ADMIN_DB.DUMMY.CKR_VALIDATION_RESULTS)
+          AND BATCH_ID = (SELECT MAX(BATCH_ID) FROM ADMIN_DB.DUMMY.CKR_VALIDATION_RESULTS)
         ORDER BY est_annual_savings_usd DESC
     """)
     validated = cursor.fetchall()
@@ -43,7 +43,7 @@ def generate_report():
         SELECT COUNT(*) AS pending, ROUND(SUM(est_annual_savings_usd), 0) AS pending_savings
         FROM ADMIN_DB.DUMMY.CKR_VALIDATION_RESULTS
         WHERE FINAL_VERDICT IS NULL
-          AND RUN_DATE = (SELECT MAX(RUN_DATE) FROM ADMIN_DB.DUMMY.CKR_VALIDATION_RESULTS)
+          AND BATCH_ID = (SELECT MAX(BATCH_ID) FROM ADMIN_DB.DUMMY.CKR_VALIDATION_RESULTS)
     """)
     pending_row = cursor.fetchone()
     pending_count = pending_row[0]
@@ -219,6 +219,7 @@ def generate_report():
         dml = row[15] or ''
         det_notes = row[17] or ''
         coco_notes = row[18] or ''
+        merge_mod = row[19] or ''
         
         # Badge class
         if 'MONITORING' in verdict:
@@ -274,6 +275,14 @@ def generate_report():
         elif not coco_notes:
             html += """
     <p><em>CoCo analysis: Not available (cross-env alignment or direct mode)</em></p>
+"""
+        
+        if merge_mod:
+            html += f"""
+    <details open>
+        <summary><strong>MERGE Query Modification Required</strong></summary>
+        <div class="merge-analysis" style="background:#fff3cd;padding:10px;border-left:4px solid #ffc107;margin:8px 0;font-family:monospace;white-space:pre-wrap;">{merge_mod}</div>
+    </details>
 """
         
         html += "</div>\n"

@@ -172,12 +172,19 @@ ranked AS (
         SUM(c.NUM_QUERIES) AS filter_query_count,
         SUM(c.PARTITIONS_SCANNED) AS col_partitions_scanned,
         SUM(c.PARTITIONS_PRUNED) AS col_partitions_pruned,
+        SUM(c.AGGREGATE_QUERY_ELAPSED_TIME) AS col_total_elapsed_ms,
         CASE WHEN SUM(c.PARTITIONS_SCANNED) + SUM(c.PARTITIONS_PRUNED) > 0
             THEN ROUND(SUM(c.PARTITIONS_PRUNED) * 100.0 / (SUM(c.PARTITIONS_SCANNED) + SUM(c.PARTITIONS_PRUNED)), 2)
             ELSE 0 END AS col_pruning_pct,
+        -- Cost-weighted rank: WHERE gets full weight, JOIN gets 0.2x
+        -- Uses elapsed time (not query count) so heavy queries dominate
         ROW_NUMBER() OVER (
             PARTITION BY c.TABLE_ID
-            ORDER BY SUM(c.PARTITIONS_SCANNED) DESC
+            ORDER BY SUM(
+                CASE WHEN c.ACCESS_TYPE = 'WHERE' THEN c.AGGREGATE_QUERY_ELAPSED_TIME * 1.0
+                     WHEN c.ACCESS_TYPE = 'JOIN'  THEN c.AGGREGATE_QUERY_ELAPSED_TIME * 0.2
+                     ELSE 0 END
+            ) DESC
         ) AS col_rank
     FROM ADMIN_DB.ACCOUNT_USAGE.COLUMN_QUERY_PRUNING_HISTORY c
     JOIN candidates cand ON c.TABLE_ID = cand.TABLE_ID
@@ -193,8 +200,48 @@ WHERE col_rank <= 3
 
 
 -- ############################################################################
+-- STEP 3B: WHERE-ONLY HEAVY QUERY FILTER ANALYSIS
+-- Identifies the top 5 most expensive columns used in WHERE predicates per table.
+-- This is the PRIMARY source for key selection (Step 7) since WHERE predicates
+-- directly benefit from clustering, while JOINs benefit minimally.
+-- ############################################################################
+CREATE OR REPLACE TRANSIENT TABLE ADMIN_DB.DUMMY.CKR_STEP3B_HEAVY_QUERY_FILTERS AS
+WITH cfg AS (
+    SELECT MAX(CASE WHEN PARAM_NAME = 'LOOKBACK_DAYS' THEN PARAM_VALUE END) AS lookback_days
+    FROM ADMIN_DB.DUMMY.CKR_CONFIG
+),
+where_columns AS (
+    SELECT
+        c.TABLE_ID,
+        c.DATABASE_NAME,
+        c.SCHEMA_NAME,
+        c.TABLE_NAME,
+        c.COLUMN_NAME,
+        SUM(c.AGGREGATE_QUERY_ELAPSED_TIME) AS total_elapsed_ms,
+        SUM(c.NUM_QUERIES) AS query_count,
+        SUM(c.PARTITIONS_SCANNED) AS partitions_scanned,
+        SUM(c.PARTITIONS_PRUNED) AS partitions_pruned,
+        CASE WHEN SUM(c.PARTITIONS_SCANNED) + SUM(c.PARTITIONS_PRUNED) > 0
+            THEN ROUND(SUM(c.PARTITIONS_PRUNED) * 100.0 / (SUM(c.PARTITIONS_SCANNED) + SUM(c.PARTITIONS_PRUNED)), 2)
+            ELSE 0 END AS col_pruning_pct,
+        ROW_NUMBER() OVER (
+            PARTITION BY c.TABLE_ID
+            ORDER BY SUM(c.AGGREGATE_QUERY_ELAPSED_TIME) DESC
+        ) AS cost_rank
+    FROM ADMIN_DB.ACCOUNT_USAGE.COLUMN_QUERY_PRUNING_HISTORY c
+    CROSS JOIN cfg
+    WHERE c.INTERVAL_START_TIME >= DATEADD('day', -cfg.lookback_days, CURRENT_TIMESTAMP())
+      AND c.ACCESS_TYPE = 'WHERE'   -- WHERE predicates ONLY
+      AND c.TABLE_ID IN (SELECT TABLE_ID FROM ADMIN_DB.DUMMY.CKR_STEP1_TABLE_SCANS)
+    GROUP BY 1, 2, 3, 4, 5
+)
+SELECT * FROM where_columns WHERE cost_rank <= 5
+;
+
+
+
+-- ############################################################################
 -- STEP 4: DML CHURN DETECTION
--- Detects truncate+reload, bulk delete patterns from TABLE_DML_HISTORY
 -- and QUERY_HISTORY (for TRUNCATE_TABLE query type)
 -- ############################################################################
 CREATE OR REPLACE TRANSIENT TABLE ADMIN_DB.DUMMY.CKR_STEP4_DML_PATTERNS AS
@@ -325,6 +372,9 @@ SELECT
         -- Staging/intermediate tables: volatile by design, clustering destroyed each load cycle
         WHEN RLIKE(s1.TABLE_NAME, '.*(_(STG|STG1|STG2|STG3|STAGE|INTM|INTERIM|TMP|TEMP)(_[0-9]+)?)$', 'i')
             THEN 'STAGING_TABLE'
+        -- Dynamic Tables: clustering keys cannot be applied (managed by Snowflake refresh)
+        WHEN s1.TABLE_NAME LIKE 'DT\\_%' ESCAPE '\\'
+            THEN 'DYNAMIC_TABLE'
         WHEN COALESCE(d.reload_pattern_ops, 0) >= cfg.truncate_threshold
             THEN 'TRUNCATE_RELOAD'
         -- Only flag as TRUNCATE_RELOAD if bulk-delete of >50% rows happened MORE THAN ONCE
@@ -351,6 +401,8 @@ SELECT
             THEN 'Filters on VARIANT/semi-structured columns. Use Search Optimization Service instead.'
         WHEN RLIKE(s1.TABLE_NAME, '.*(_(STG|STG1|STG2|STG3|STAGE|INTM|INTERIM|TMP|TEMP)(_[0-9]+)?)$', 'i')
             THEN 'Staging/intermediate table (name ends with _STG/_STAGE/_INTM/_TMP). Clustering destroyed on each load cycle.'
+        WHEN s1.TABLE_NAME LIKE 'DT\\_%' ESCAPE '\\'
+            THEN 'Dynamic Table (DT_ prefix). Clustering keys cannot be applied to Dynamic Tables - they are managed by Snowflake automatic refresh.'
         WHEN COALESCE(d.reload_pattern_ops, 0) >= cfg.truncate_threshold
             THEN 'TRUNCATE+RELOAD pattern (' || d.reload_pattern_ops || ' full reload ops). Clustering destroyed every cycle.'
         WHEN COALESCE(d.reload_pattern_ops, 0) > 1
@@ -388,28 +440,33 @@ WITH cfg AS (
     FROM ADMIN_DB.DUMMY.CKR_CONFIG
 ),
 recommended_keys AS (
-    -- Deduplicate: a column may appear multiple times (WHERE + JOIN access types)
-    -- Aggregate by COLUMN_NAME first, then rank to avoid duplicate key_col_1 = key_col_2
+    -- PRIMARY source: Step 3B (WHERE-only, cost-ranked by elapsed time)
+    -- FALLBACK: Step 3 (WHERE+JOIN weighted) if no WHERE columns exist for a table
     SELECT
         TABLE_ID,
         MAX(CASE WHEN dedup_rank = 1 THEN COLUMN_NAME END) AS key_col_1,
         MAX(CASE WHEN dedup_rank = 2 THEN COLUMN_NAME END) AS key_col_2,
         MAX(CASE WHEN dedup_rank = 3 THEN COLUMN_NAME END) AS key_col_3,
-        MAX(CASE WHEN dedup_rank = 1 THEN total_query_count END) AS key1_query_count,
-        MAX(CASE WHEN dedup_rank = 1 THEN avg_prune_pct END) AS key1_current_prune_pct,
-        MAX(CASE WHEN dedup_rank = 2 THEN total_query_count END) AS key2_query_count,
-        MAX(CASE WHEN dedup_rank = 2 THEN avg_prune_pct END) AS key2_current_prune_pct
+        MAX(CASE WHEN dedup_rank = 1 THEN query_count END) AS key1_query_count,
+        MAX(CASE WHEN dedup_rank = 1 THEN col_pruning_pct END) AS key1_current_prune_pct,
+        MAX(CASE WHEN dedup_rank = 2 THEN query_count END) AS key2_query_count,
+        MAX(CASE WHEN dedup_rank = 2 THEN col_pruning_pct END) AS key2_current_prune_pct
     FROM (
-        SELECT
-            TABLE_ID,
-            COLUMN_NAME,
-            SUM(filter_query_count) AS total_query_count,
-            AVG(col_pruning_pct) AS avg_prune_pct,
-            ROW_NUMBER() OVER (
-                PARTITION BY TABLE_ID
-                ORDER BY SUM(filter_query_count) DESC
-            ) AS dedup_rank
+        -- Prefer Step 3B WHERE-only columns (primary)
+        SELECT TABLE_ID, COLUMN_NAME, query_count, col_pruning_pct, total_elapsed_ms,
+               ROW_NUMBER() OVER (PARTITION BY TABLE_ID ORDER BY total_elapsed_ms DESC) AS dedup_rank
+        FROM ADMIN_DB.DUMMY.CKR_STEP3B_HEAVY_QUERY_FILTERS
+        
+        UNION ALL
+        
+        -- Fallback to Step 3 (weighted WHERE+JOIN) for tables without WHERE-only data
+        SELECT TABLE_ID, COLUMN_NAME, 
+               SUM(filter_query_count) AS query_count, 
+               AVG(col_pruning_pct) AS col_pruning_pct,
+               SUM(col_total_elapsed_ms) AS total_elapsed_ms,
+               ROW_NUMBER() OVER (PARTITION BY TABLE_ID ORDER BY SUM(col_total_elapsed_ms) DESC) AS dedup_rank
         FROM ADMIN_DB.DUMMY.CKR_STEP3_COLUMN_FILTERS
+        WHERE TABLE_ID NOT IN (SELECT DISTINCT TABLE_ID FROM ADMIN_DB.DUMMY.CKR_STEP3B_HEAVY_QUERY_FILTERS)
         GROUP BY TABLE_ID, COLUMN_NAME
     )
     WHERE dedup_rank <= 3
